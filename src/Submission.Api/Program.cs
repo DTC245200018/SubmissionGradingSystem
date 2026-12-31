@@ -9,6 +9,7 @@ var connectionString = builder.Configuration.GetConnectionString("Postgres")
 
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddSingleton<SubmissionRepository>();
+builder.Services.AddSingleton<RabbitMqPublisher>();
 
 var app = builder.Build();
 
@@ -23,6 +24,7 @@ app.MapPost("/assignments/{id:int}/submissions", async (
     int id,
     SubmitAssignmentRequest request,
     SubmissionRepository repository,
+    RabbitMqPublisher publisher,
     ILogger<Program> logger) =>
 {
     if (string.IsNullOrWhiteSpace(request.StudentId) || string.IsNullOrWhiteSpace(request.AnswerText))
@@ -35,7 +37,19 @@ app.MapPost("/assignments/{id:int}/submissions", async (
         Guid.NewGuid(), id, request.StudentId.Trim(), request.AnswerText.Trim(),
         SubmissionStatuses.Submitted, null, null, DateTimeOffset.UtcNow, null);
 
+    // Lưu vào database trước, sau đó mới gửi vào hàng đợi.
     await repository.AddAsync(submission);
+
+    try
+    {
+        await publisher.PublishAsync(new GradingJobMessage(submission.Id));
+    }
+    catch (Exception ex)
+    {
+        // Bài đã lưu trong database nên không mất; phần gửi lại sẽ bổ sung sau.
+        logger.LogError(ex, "Chưa đưa được bài {SubmissionId} vào hàng đợi", submission.Id);
+    }
+
     logger.LogInformation("Đã nhận bài nộp {SubmissionId} của {StudentId}", submission.Id, submission.StudentId);
 
     return Results.Created($"/submissions/{submission.Id}", submission);
